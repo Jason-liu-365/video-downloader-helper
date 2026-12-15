@@ -1,0 +1,12 @@
+.local/
+credentials/
+下载视频/
+.tools/
+runtime/
+__pycache__/
+*.pyc
+*.pyo
+*.zip
+*.part
+.env
+.pytest_cache/
