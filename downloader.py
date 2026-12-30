@@ -79,11 +79,20 @@ def remove_history(filename: str) -> list[dict]:
     return updated
 
 
-def transfer(url: str, destination: Path, referer: str, progress, extra_headers: dict | None = None, *, allow_encrypted: bool = False) -> None:
+def transfer(
+    url: str,
+    destination: Path,
+    referer: str,
+    progress,
+    extra_headers: dict | None = None,
+    *,
+    allow_encrypted: bool = False,
+    use_proxy: bool = False,
+) -> None:
     req_headers = {'User-Agent': UA, 'Referer': referer, 'Accept': '*/*', **(extra_headers or {})}
     for _ in range(6):
         media_url(url, allow_encrypted=allow_encrypted)
-        with request(url, headers=req_headers, allow_custom_port=True) as r:
+        with request(url, headers=req_headers, allow_custom_port=True, use_proxy=use_proxy) as r:
             if r.status in REDIRECT and r.getheader('Location'):
                 url = U.urljoin(url, r.getheader('Location'))
                 continue
@@ -112,7 +121,16 @@ def transfer(url: str, destination: Path, referer: str, progress, extra_headers:
     raise Problem('媒体链接重定向次数过多。')
 
 
-def transfer_with_fallback(candidates: list[str], destination: Path, referer: str, progress, extra_headers: dict | None = None, *, allow_encrypted: bool = False) -> None:
+def transfer_with_fallback(
+    candidates: list[str],
+    destination: Path,
+    referer: str,
+    progress,
+    extra_headers: dict | None = None,
+    *,
+    allow_encrypted: bool = False,
+    use_proxy: bool = False,
+) -> None:
     if not candidates:
         raise Problem('未获取到可下载的视频直链。')
     last_err: Problem | None = None
@@ -120,7 +138,7 @@ def transfer_with_fallback(candidates: list[str], destination: Path, referer: st
         try:
             if destination.exists():
                 destination.unlink()
-            transfer(candidate, destination, referer, progress, extra_headers, allow_encrypted=allow_encrypted)
+            transfer(candidate, destination, referer, progress, extra_headers, allow_encrypted=allow_encrypted, use_proxy=use_proxy)
             return
         except Problem as exc:
             last_err = exc
@@ -154,6 +172,7 @@ def save(media: ResolvedMedia, progress) -> dict:
 
     referer = media.referer or HOSTS.get(media.platform, '')
     allow_encrypted = media.platform == 'wechat_channels'
+    use_proxy = media.platform == 'x'
 
     with tempfile.TemporaryDirectory(prefix='.partial-', dir=OUT) as temp:
         ff_inputs: list[str] = []
@@ -174,6 +193,7 @@ def save(media: ResolvedMedia, progress) -> dict:
                 report,
                 media.headers,
                 allow_encrypted=allow_encrypted,
+                use_proxy=use_proxy,
             )
             if idx == 0 and media.decrypt_key:
                 progress(86, '正在解密视频号媒体流…')

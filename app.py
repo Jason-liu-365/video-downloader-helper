@@ -22,10 +22,11 @@ if src.VENV.is_dir() and str(src.VENV) not in sys.path:
 import credentials as creds
 import downloader as dl
 import engines as eng
+import transcriber as tr
 
 def _build_instance_id() -> str:
     h = hashlib.sha256(str(src.ROOT).encode())
-    for name in ('app.py', 'credentials.py', 'engines.py', 'sources.py', 'downloader.py', 'index.html'):
+    for name in ('app.py', 'credentials.py', 'engines.py', 'sources.py', 'downloader.py', 'transcriber.py', 'index.html'):
         p = src.ROOT / name
         if p.is_file():
             st = p.stat()
@@ -36,6 +37,7 @@ def _build_instance_id() -> str:
 KEY = secrets.token_hex(32)
 ID = _build_instance_id()
 LOCK = threading.RLock()
+BATCH_CANCEL = threading.Event()
 REC = src.STATE / 'port.txt'
 INSPECT_CACHE: OrderedDict[str, eng.InspectedVideo] = OrderedDict()
 
@@ -44,11 +46,13 @@ ST = {
     'taskType': '',
     'platform': '',
     'progress': 0,
-    'message': '粘贴抖音、微信视频号、小红书或哔哩哔哩的视频链接即可开始。',
+    'message': '粘贴 1 条或多条视频链接，支持抖音、微信视频号、小红书、B站与 X。',
     'filename': '',
     'title': '',
     'folder': str(src.OUT),
     'preview': None,
+    'transcript': None,
+    'batch': None,
 }
 
 
@@ -63,6 +67,11 @@ def initialize() -> None:
 def state() -> dict:
     with LOCK:
         snapshot = dict(ST)
+        batch = ST.get('batch')
+        if isinstance(batch, dict):
+            batch_copy = dict(batch)
+            batch_copy['items'] = [dict(x) for x in batch.get('items', [])]
+            snapshot['batch'] = batch_copy
     snapshot['deps'] = eng.deps()
     snapshot['config'] = creds.public_summary()
     snapshot['history'] = dl.load_history()
@@ -80,7 +89,7 @@ def _store_inspected(item: eng.InspectedVideo) -> None:
     with LOCK:
         INSPECT_CACHE[item.inspect_id] = item
         INSPECT_CACHE.move_to_end(item.inspect_id)
-        while len(INSPECT_CACHE) > 12:
+        while len(INSPECT_CACHE) > 60:
             INSPECT_CACHE.popitem(last=False)
 
 
@@ -99,10 +108,11 @@ def _inspect_worker(platform: str, url: str) -> None:
                 taskType='inspect',
                 platform=platform,
                 progress=100,
-                message='已提取视频信息，请选择要下载的清晰度。',
+                message='已提取视频信息，可选择下载清晰度或直接提取文案。',
                 filename='',
                 title=inspected.title,
                 preview=inspected.to_public_dict(),
+                transcript=None,
             )
         return
     except src.Problem as ex:
@@ -115,6 +125,187 @@ def _inspect_worker(platform: str, url: str) -> None:
         reason = '网络连接失败或目标站点暂时无法访问，请检查网络后重试。'
     except Exception:
         reason = '视频解析失败，请核对链接是否为公开单条视频，或点击「账号与登录」查看帮助。'
+    with LOCK:
+        ST.update(phase='error', message=reason, filename='', title='', progress=0)
+
+
+def _format_worker_error(exc: Exception, mode: str = 'download') -> str:
+    if isinstance(exc, src.Problem):
+        return str(exc)
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return '处理超时，请检查网络连接或链接有效期后重试。'
+    if isinstance(exc, PermissionError):
+        return '没有目录写入权限或文件被占用，请检查目录权限后重试。'
+    if isinstance(exc, (OSError, src.http.client.HTTPException)):
+        return '网络连接失败或目标服务暂时无法访问，请检查网络后重试。'
+    if mode == 'transcribe':
+        return '文案提取失败，请检查链接是否有效或核对「账号与设置 → 语音转文案」配置。'
+    return '处理失败，请核对链接是否为公开单条视频或稍后重试。'
+
+
+def _batch_worker(batch_id: str, mode: str, raw_items: list[dict]) -> None:
+    total = len(raw_items)
+    mode_label = '批量提取文案' if mode == 'transcribe' else '批量下载视频'
+    success = 0
+    failed = 0
+    cancelled_count = 0
+
+    for idx, entry in enumerate(raw_items):
+        with LOCK:
+            batch = ST.get('batch')
+            if not isinstance(batch, dict) or batch.get('id') != batch_id:
+                return
+            item = batch['items'][idx]
+
+        if BATCH_CANCEL.is_set():
+            with LOCK:
+                batch = ST.get('batch')
+                if isinstance(batch, dict) and batch.get('id') == batch_id:
+                    for rest in range(idx, total):
+                        if batch['items'][rest]['status'] == 'pending':
+                            batch['items'][rest].update(status='cancelled', progress=0, message='已手动停止')
+                            cancelled_count += 1
+                    batch['cancelled'] = True
+            break
+
+        platform = entry['platform']
+        url = entry['url']
+        p_label = src.LABELS.get(platform, platform)
+        with LOCK:
+            batch = ST.get('batch')
+            if isinstance(batch, dict) and batch.get('id') == batch_id:
+                batch['currentIndex'] = idx
+                batch['items'][idx].update(status='working', progress=5, message='正在解析视频信息…')
+            ST.update(
+                platform=platform,
+                title=item.get('title') or url,
+                progress=int(idx / max(1, total) * 100),
+                message=f'{mode_label} · 第 {idx + 1}/{total} 条（{p_label}）：正在解析…',
+            )
+
+        def item_progress(pct: int, msg: str, _idx: int = idx, _label: str = p_label) -> None:
+            clamped = max(0, min(100, int(pct or 0)))
+            overall = int((_idx + clamped / 100.0) / max(1, total) * 100)
+            with LOCK:
+                b = ST.get('batch')
+                if isinstance(b, dict) and b.get('id') == batch_id:
+                    b['items'][_idx].update(progress=clamped, message=msg)
+                ST.update(progress=min(99, overall), message=f'{mode_label} · 第 {_idx + 1}/{total} 条（{_label}）：{msg}')
+
+        try:
+            if platform == 'wechat_channels':
+                cfg = creds.load_config()
+                if not cfg['wechat_yuanbao_cookie'] and not cfg['wechat_api_base']:
+                    raise src.Problem('视频号需先在「账号与设置」免费扫码登录一次腾讯元宝。')
+            inspected = eng.inspect_video(platform, url, item_progress)
+            _store_inspected(inspected)
+            with LOCK:
+                b = ST.get('batch')
+                if isinstance(b, dict) and b.get('id') == batch_id and inspected.title:
+                    b['items'][idx]['title'] = inspected.title
+
+            if mode == 'transcribe':
+                t_res = tr.extract_transcript(inspected, item_progress)
+                with LOCK:
+                    b = ST.get('batch')
+                    if isinstance(b, dict) and b.get('id') == batch_id:
+                        b['items'][idx].update(
+                            status='done',
+                            progress=100,
+                            title=t_res.get('title') or inspected.title or url,
+                            transcript=t_res['text'],
+                            transcriptSource=t_res['source'],
+                            transcriptLabel=t_res['sourceLabel'],
+                            description=t_res.get('description') or '',
+                            message=t_res['sourceLabel'],
+                        )
+            else:
+                media = eng.media_for_quality(inspected, inspected.default_quality_id)
+                d_res = dl.download_resolved(media, item_progress)
+                with LOCK:
+                    b = ST.get('batch')
+                    if isinstance(b, dict) and b.get('id') == batch_id:
+                        b['items'][idx].update(
+                            status='done',
+                            progress=100,
+                            filename=d_res['filename'],
+                            title=d_res.get('title') or inspected.title or d_res['filename'],
+                            message='已保存到「下载视频」文件夹',
+                        )
+            success += 1
+        except Exception as exc:
+            failed += 1
+            reason = _format_worker_error(exc, mode)
+            with LOCK:
+                b = ST.get('batch')
+                if isinstance(b, dict) and b.get('id') == batch_id:
+                    b['items'][idx].update(status='error', progress=0, message=reason)
+        finally:
+            with LOCK:
+                b = ST.get('batch')
+                if isinstance(b, dict) and b.get('id') == batch_id:
+                    b['done'] = success + failed + cancelled_count
+                    b['success'] = success
+                    b['failed'] = failed
+                    b['cancelledCount'] = cancelled_count
+
+    with LOCK:
+        b = ST.get('batch')
+        if isinstance(b, dict) and b.get('id') == batch_id:
+            b['running'] = False
+            b['currentIndex'] = -1
+            b['done'] = success + failed + cancelled_count
+            b['success'] = success
+            b['failed'] = failed
+            b['cancelledCount'] = cancelled_count
+            if cancelled_count:
+                summary = f'{mode_label}已停止：成功 {success} 条，失败 {failed} 条，已停止 {cancelled_count} 条。'
+            elif failed:
+                summary = f'{mode_label}完成：成功 {success} 条，失败 {failed} 条（可点击「重试失败项」）。'
+            else:
+                summary = f'{mode_label}全部完成：共 {success} 条成功！'
+        else:
+            summary = f'{mode_label}已结束。'
+        ST.update(
+            phase='done',
+            taskType='batch-' + mode,
+            platform='',
+            progress=100,
+            message=summary,
+            filename='',
+            title='',
+        )
+
+
+def _transcribe_worker(inspected: eng.InspectedVideo | None, platform: str = '', url: str = '') -> None:
+    try:
+        target = inspected
+        if target is None:
+            target = eng.inspect_video(platform, url, progress)
+            _store_inspected(target)
+            with LOCK:
+                ST.update(platform=platform, title=target.title, preview=target.to_public_dict())
+        result = tr.extract_transcript(target, progress)
+        with LOCK:
+            ST.update(
+                phase='done',
+                taskType='transcribe',
+                platform=target.platform,
+                progress=100,
+                message='文案已提取完成（未保存视频文件到电脑）。',
+                filename='',
+                title=target.title,
+                transcript=result,
+            )
+        return
+    except src.Problem as ex:
+        reason = str(ex)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        reason = '文案提取超时，请检查网络后重试。'
+    except (OSError, src.http.client.HTTPException):
+        reason = '网络连接失败或语音识别服务暂时不可用，请检查网络后重试。'
+    except Exception:
+        reason = '文案提取失败，请重试或检查「账号与登录」中的语音识别设置。'
     with LOCK:
         ST.update(phase='error', message=reason, filename='', title='', progress=0)
 
@@ -307,12 +498,37 @@ def _save_settings(data: dict) -> None:
     if data.get('clearBilibiliCookie'):
         patch['bilibili_cookie'] = ''
 
+    if 'asrApiBase' in data:
+        raw_asr_base = data.get('asrApiBase')
+        if not isinstance(raw_asr_base, str):
+            raise src.Problem('语音识别服务地址格式不正确。')
+        cleaned_base = src.base_url(raw_asr_base)
+        patch['asr_api_base'] = '' if (not cleaned_base or cleaned_base == creds.DEFAULT_ASR_API_BASE) else cleaned_base
+    if 'asrModel' in data:
+        raw_model = data.get('asrModel')
+        if not isinstance(raw_model, str) or len(raw_model) > 128:
+            raise src.Problem('语音识别模型名称格式不正确。')
+        cleaned_model = raw_model.strip()
+        patch['asr_model'] = '' if (not cleaned_model or cleaned_model == creds.DEFAULT_ASR_MODEL) else cleaned_model
+    if 'asrApiKey' in data and data.get('asrApiKey') is not None:
+        raw_asr_key = data.get('asrApiKey')
+        if not isinstance(raw_asr_key, str):
+            raise src.Problem('语音识别 API Key 格式不正确。')
+        asr_key = raw_asr_key.strip()
+        if asr_key:
+            if len(asr_key) > 512 or not src.re.fullmatch(r'[!-~]+', asr_key):
+                raise src.Problem('请输入有效的语音识别 API Key，不要包含空格或换行。')
+            patch['asr_api_key'] = asr_key
+    if data.get('clearAsrApiKey'):
+        patch['asr_api_key'] = ''
+
     if patch:
         creds.save_config(patch)
 
     for platform, field_key, clear_key in (
         ('douyin', 'douyinCookie', 'clearDouyinCookie'),
         ('xiaohongshu', 'xiaohongshuCookie', 'clearXhsCookie'),
+        ('x', 'xCookie', 'clearXCookie'),
     ):
         if data.get(clear_key):
             creds.clear_platform_cookie(platform)
@@ -342,8 +558,98 @@ def launch(kind: str, data: dict) -> None:
                 raise src.Problem(str(exc)) from None
             return
 
+        if kind == 'batch-cancel':
+            BATCH_CANCEL.set()
+            b = ST.get('batch')
+            if isinstance(b, dict) and b.get('running'):
+                b['cancelled'] = True
+                ST['message'] = '正在停止剩余任务，等待当前条目收尾…'
+            return
+
         if ST['phase'] == 'working':
             raise src.Problem('当前已有任务正在进行，请等待完成后再操作。')
+
+        if kind == 'batch-clear':
+            ST['batch'] = None
+            if str(ST.get('taskType') or '').startswith('batch-'):
+                ST.update(phase='idle', taskType='', progress=0, message='粘贴 1 条或多条视频链接，支持抖音、微信视频号、小红书、B站与 X。', filename='', title='')
+            return
+
+        if kind == 'batch-start':
+            mode = str(data.get('mode') or 'download').strip()
+            if mode not in ('download', 'transcribe'):
+                raise src.Problem('不支持的批量操作模式。')
+            raw_items_in = data.get('items')
+            if isinstance(raw_items_in, list):
+                parsed_items = []
+                seen = set()
+                for entry in raw_items_in:
+                    u = str((entry or {}).get('url') or '').strip() if isinstance(entry, dict) else str(entry or '').strip()
+                    if not u:
+                        continue
+                    try:
+                        p = src.classify(u)
+                        norm = src.normalize(p, u)
+                    except src.Problem:
+                        continue
+                    if (p, norm) in seen:
+                        continue
+                    seen.add((p, norm))
+                    parsed_items.append({'platform': p, 'platformLabel': src.LABELS.get(p, p), 'url': u, 'normalized': norm})
+                if not parsed_items:
+                    raise src.Problem('没有可重试的有效链接。')
+                if len(parsed_items) > 30:
+                    raise src.Problem('单次批量最多支持 30 条视频链接。')
+            else:
+                parsed_items = src.parse_many(data.get('text', ''))
+
+            BATCH_CANCEL.clear()
+            batch_id = secrets.token_hex(6)
+            batch_state = {
+                'id': batch_id,
+                'mode': mode,
+                'running': True,
+                'cancelled': False,
+                'total': len(parsed_items),
+                'done': 0,
+                'success': 0,
+                'failed': 0,
+                'cancelledCount': 0,
+                'currentIndex': 0,
+                'items': [
+                    {
+                        'index': i,
+                        'platform': it['platform'],
+                        'platformLabel': it['platformLabel'],
+                        'url': it['url'],
+                        'title': '',
+                        'status': 'pending',
+                        'progress': 0,
+                        'message': '等待处理',
+                        'filename': '',
+                        'transcript': '',
+                        'transcriptSource': '',
+                        'transcriptLabel': '',
+                        'description': '',
+                    }
+                    for i, it in enumerate(parsed_items)
+                ],
+            }
+            mode_label = '批量提取文案' if mode == 'transcribe' else '批量下载视频'
+            ST.update(
+                phase='working',
+                taskType='batch-' + mode,
+                platform='',
+                progress=2,
+                message=f'准备开始{mode_label}（共 {len(parsed_items)} 条）…',
+                filename='',
+                title='',
+                preview=None,
+                transcript=None,
+                batch=batch_state,
+            )
+            threading.Thread(target=_batch_worker, args=(batch_id, mode, parsed_items), daemon=True).start()
+            return
 
         if kind == 'install-tools':
             ST.update(phase='working', taskType='install', platform='', progress=5, message='准备安装必要下载工具…', filename='', title='')
@@ -365,8 +671,36 @@ def launch(kind: str, data: dict) -> None:
                 cfg = creds.load_config()
                 if not cfg['wechat_yuanbao_cookie'] and not cfg['wechat_api_base']:
                     raise src.Problem('微信视频号需要先点右上角「账号与登录」免费扫码登录一次腾讯元宝。')
-            ST.update(phase='working', taskType='inspect', platform=platform, progress=5, message='正在识别视频信息与清晰度…', filename='', title='', preview=None)
+            ST.update(phase='working', taskType='inspect', platform=platform, progress=5, message='正在识别视频信息与清晰度…', filename='', title='', preview=None, transcript=None)
             threading.Thread(target=_inspect_worker, args=(platform, url), daemon=True).start()
+            return
+
+        if kind == 'transcribe':
+            inspect_id = str(data.get('inspectId') or '').strip()
+            if inspect_id:
+                inspected = _get_inspected(inspect_id)
+                if inspected is None:
+                    raise src.Problem('视频解析结果已过期，请重新点击「提取视频」。')
+                ST.update(
+                    phase='working',
+                    taskType='transcribe',
+                    platform=inspected.platform,
+                    progress=8,
+                    message='准备提取视频文案…',
+                    filename='',
+                    title=inspected.title,
+                    transcript=None,
+                )
+                threading.Thread(target=_transcribe_worker, args=(inspected,), daemon=True).start()
+                return
+            platform, url = src.parse(data.get('text', ''))
+            src.normalize(platform, url)
+            if platform == 'wechat_channels':
+                cfg = creds.load_config()
+                if not cfg['wechat_yuanbao_cookie'] and not cfg['wechat_api_base']:
+                    raise src.Problem('微信视频号需要先点右上角「账号与登录」免费扫码登录一次腾讯元宝。')
+            ST.update(phase='working', taskType='transcribe', platform=platform, progress=5, message='准备解析链接并提取文案…', filename='', title='', preview=None, transcript=None)
+            threading.Thread(target=_transcribe_worker, args=(None, platform, url), daemon=True).start()
             return
 
         if kind == 'download':
@@ -417,7 +751,7 @@ def _fetch_cover_bytes(inspect_id: str) -> tuple[bytes, str] | None:
                 hdrs = {'User-Agent': src.UA, 'Accept': 'image/*,*/*'}
                 if referer:
                     hdrs['Referer'] = referer
-                with src.request(url, headers=hdrs, allow_custom_port=True) as res:
+                with src.request(url, headers=hdrs, allow_custom_port=True, use_proxy=(inspected.platform == 'x')) as res:
                     if res.status in src.REDIRECT and res.getheader('Location'):
                         url = U.urljoin(url, res.getheader('Location'))
                         continue

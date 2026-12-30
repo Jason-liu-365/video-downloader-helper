@@ -10,6 +10,7 @@ import secrets
 import socket
 import time
 import urllib.parse as U
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -23,19 +24,21 @@ SITES = {
     'xiaohongshu': ('xiaohongshu.com', 'xhslink.com'),
     'bilibili': ('bilibili.com', 'b23.tv', 'bili2233.cn'),
     'wechat_channels': ('channels.weixin.qq.com', 'finder.video.qq.com', 'finder.weixin.qq.com'),
+    'x': ('x.com', 'twitter.com', 'fxtwitter.com', 'vxtwitter.com', 't.co'),
 }
 HOSTS = {
     'douyin': 'https://www.douyin.com/',
     'xiaohongshu': 'https://www.xiaohongshu.com/',
     'bilibili': 'https://www.bilibili.com/',
     'wechat_channels': 'https://channels.weixin.qq.com/',
+    'x': 'https://x.com/',
 }
-LABELS = dict(douyin='抖音', xiaohongshu='小红书', bilibili='B站', wechat_channels='视频号')
-EXTRACTORS = dict(xiaohongshu='XiaoHongShu', bilibili='BiliBili')
+LABELS = dict(douyin='抖音', xiaohongshu='小红书', bilibili='B站', wechat_channels='视频号', x='X')
+EXTRACTORS = dict(xiaohongshu='XiaoHongShu', bilibili='BiliBili', x='Twitter')
 MAX_BYTES = 4 * 1024**3
 UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 MOBILE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'
-BAD_LINK = '请粘贴抖音、小红书、B 站的单条视频分享链接，或微信视频号链接，不支持主页、图文或合集。'
+BAD_LINK = '请粘贴抖音、小红书、B 站、X 的单条视频分享链接，或微信视频号链接，不支持主页、图文或合集。'
 BLOCKED = '该内容加密、受保护或未授权下载。请使用平台提供的保存方式。'
 REDIRECT = {301, 302, 303, 307, 308}
 
@@ -115,11 +118,51 @@ def parse(text: str) -> tuple[str, str]:
     return found[0]
 
 
+def parse_many(text: str, *, max_items: int = 30) -> list[dict]:
+    """Extract, normalize, and deduplicate up to max_items supported video URLs across platforms."""
+    if not isinstance(text, str) or len(text) > 100_000:
+        raise Problem('输入文本过长，请分批粘贴链接。')
+    candidates = re.findall(r'''(?i)https?://[^\s<>"'，。；！、【】（）《》「」]+''', text)
+    if not candidates:
+        raise Problem('没有识别到链接，请粘贴抖音、视频号、小红书、B站或 X 的视频分享链接。')
+
+    items: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    first_specific_error = ''
+    for candidate in candidates:
+        url = U.urldefrag(candidate.rstrip('.,);!?]}:…')).url
+        try:
+            platform = classify(url)
+            norm = normalize(platform, url)
+        except Problem as exc:
+            msg = str(exc)
+            if not first_specific_error and '图文' in msg:
+                first_specific_error = msg
+            continue
+        key = (platform, norm)
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append({
+            'platform': platform,
+            'platformLabel': LABELS.get(platform, platform),
+            'url': url,
+            'normalized': norm,
+        })
+
+    if not items:
+        raise Problem(first_specific_error or '没有识别到支持的视频链接，请粘贴抖音、小红书、B站、X 或微信视频号的单条视频链接。')
+    if len(items) > max_items:
+        raise Problem(f'单次批量最多支持 {max_items} 条视频链接，当前识别到 {len(items)} 条，请分批处理。')
+    return items
+
+
 def short(p: str, u) -> bool:
     return (
         p == 'douyin' and belongs(u.hostname, ('v.douyin.com',))
         or p == 'xiaohongshu' and belongs(u.hostname, ('xhslink.com',))
         or p == 'bilibili' and belongs(u.hostname, ('b23.tv', 'bili2233.cn'))
+        or p == 'x' and belongs(u.hostname, ('t.co',))
     )
 
 
@@ -136,6 +179,11 @@ def normalize(p: str, url: str) -> str:
             raise Problem(BAD_LINK)
         return url
     info = U.parse_qs(u.query)
+    if p == 'x':
+        m = re.match(r'^/(?:(?:i/web|i|[A-Za-z0-9_]{1,30})/status|statuses)/([0-9]{5,25})(?:/.*)?$', u.path)
+        if not m:
+            raise Problem(BAD_LINK)
+        return 'https://x.com/i/status/' + m.group(1)
     if p == 'douyin':
         if re.match(r'^/(?:share/)?note/\d+', u.path):
             raise Problem('这是抖音图文作品，本工具仅支持视频下载。')
@@ -168,29 +216,73 @@ def public_ip(host: str, port: int):
     return sorted(ips, key=lambda x: x.version)
 
 
+def system_http_proxy() -> str:
+    """Return local HTTP proxy (e.g. http://127.0.0.1:7897) from OS/env if valid."""
+    try:
+        proxies = urllib.request.getproxies() or {}
+    except Exception:
+        return ''
+    for key in ('https', 'http'):
+        raw = str(proxies.get(key) or '').strip()
+        if not raw:
+            continue
+        candidate = raw if '://' in raw else 'http://' + raw
+        try:
+            pu = U.urlsplit(candidate)
+            if pu.scheme in ('http', 'https') and pu.hostname in ('127.0.0.1', 'localhost') and pu.port and 1 <= pu.port <= 65535:
+                return f'http://{pu.hostname}:{pu.port}'
+        except (ValueError, UnicodeError):
+            continue
+    return ''
+
+
 @contextlib.contextmanager
-def request(url: str, *, method: str = 'GET', headers: dict | None = None, data: bytes | None = None, allow_custom_port: bool = False):
-    """Resolve once, dial vetted public IP, keep verified TLS hostname. No automatic redirects."""
+def request(
+    url: str,
+    *,
+    method: str = 'GET',
+    headers: dict | None = None,
+    data: bytes | None = None,
+    allow_custom_port: bool = False,
+    use_proxy: bool = False,
+    timeout: int = 25,
+):
+    """Resolve once, dial vetted public IP (or local OS proxy when use_proxy=True), keep verified TLS hostname. No automatic redirects."""
     u = validate(url, allow_custom_port=allow_custom_port)
     port = u.port or (443 if u.scheme == 'https' else 80)
-    addr = public_ip(u.hostname, port)
-    client = (http.client.HTTPSConnection if u.scheme == 'https' else http.client.HTTPConnection)(u.hostname, port, timeout=25)
-
-    def connect(_address, timeout, source_address):
-        last = None
-        for ip in addr[:3]:
-            try:
-                return socket.create_connection((str(ip), port), timeout, source_address)
-            except OSError as exc:
-                last = exc
-        raise last  # type: ignore[misc]
-
-    client._create_connection = connect
     route = U.quote(u.path or '/', safe="/%:+-._~!$&'()*,;=@")
     if u.query:
         route += '?' + U.quote(u.query, safe="/%:+-._~!$&'()*,;=@?[]")
+
+    proxy_url = system_http_proxy() if use_proxy else ''
+    if proxy_url:
+        pu = U.urlsplit(proxy_url)
+        if u.scheme == 'https':
+            client = http.client.HTTPSConnection(pu.hostname, pu.port, timeout=timeout)
+            client.set_tunnel(u.hostname, port)
+            req_target = route
+        else:
+            client = http.client.HTTPConnection(pu.hostname, pu.port, timeout=timeout)
+            host_part = u.hostname if port == 80 else f'{u.hostname}:{port}'
+            req_target = f'http://{host_part}{route}'
+    else:
+        addr = public_ip(u.hostname, port)
+        client = (http.client.HTTPSConnection if u.scheme == 'https' else http.client.HTTPConnection)(u.hostname, port, timeout=timeout)
+
+        def connect(_address, conn_timeout, source_address):
+            last = None
+            for ip in addr[:3]:
+                try:
+                    return socket.create_connection((str(ip), port), conn_timeout, source_address)
+                except OSError as exc:
+                    last = exc
+            raise last  # type: ignore[misc]
+
+        client._create_connection = connect
+        req_target = route
+
     try:
-        client.request(method, route, body=data, headers={'User-Agent': UA, 'Accept-Encoding': 'identity', **(headers or {})})
+        client.request(method, req_target, body=data, headers={'User-Agent': UA, 'Accept-Encoding': 'identity', **(headers or {})})
         with client.getresponse() as response:
             yield response
     finally:
@@ -214,7 +306,7 @@ def expand(platform: str, url: str) -> str:
         hdrs = {'Referer': HOSTS[platform]} if platform == 'xiaohongshu' else {}
         if platform == 'douyin':
             hdrs['User-Agent'] = MOBILE_UA
-        with request(url, headers=hdrs) as res:
+        with request(url, headers=hdrs, use_proxy=(platform == 'x')) as res:
             location = res.getheader('Location')
             if res.status not in REDIRECT or not location:
                 raise Problem('短链接未能展开。请在浏览器打开，复制地址栏里完整的作品链接。')
@@ -516,6 +608,73 @@ def channels(url: str, base: str, token: str) -> dict:
             raise Problem('视频号接口返回 HTTP %d，请检查服务和配额。' % r.status)
         data = _read_json_response(r, '视频号解析服务')
     return channel_media(data)
+
+
+def x_via_fxtwitter(status_url: str) -> dict:
+    """Resolve X (Twitter) public video tweet metadata and MP4 variants via api.fxtwitter.com."""
+    normalized = normalize('x', status_url)
+    tid = normalized.rsplit('/', 1)[-1]
+    endpoint = f'https://api.fxtwitter.com/i/status/{tid}'
+    headers = {'Accept': 'application/json', 'User-Agent': UA}
+    with request(endpoint, headers=headers, use_proxy=True, timeout=20) as res:
+        if res.status == 404:
+            raise Problem('这条 X 推文不存在或已被删除。')
+        if not (200 <= res.status < 300):
+            raise Problem(f'X 备用解析接口返回 HTTP {res.status}，请稍后重试或确认代理连接正常。')
+        data = _read_json_response(res, 'X 备用解析接口')
+
+    tweet = data.get('tweet') or {}
+    if not isinstance(tweet, dict):
+        raise Problem('未从 X 响应中读取到推文信息。')
+    media_block = tweet.get('media') or {}
+    videos = media_block.get('videos') or []
+    if not isinstance(videos, list) or not videos:
+        raise Problem('这条 X 推文不包含可下载的视频。')
+
+    v0 = videos[0] if isinstance(videos[0], dict) else {}
+    raw_variants = v0.get('variants') or []
+    if not raw_variants and v0.get('url'):
+        raw_variants = [{'url': v0.get('url'), 'content_type': 'video/mp4', 'bitrate': 0}]
+
+    fallback_w = int(v0.get('width') or 0)
+    fallback_h = int(v0.get('height') or 0)
+    streams: list[dict] = []
+    seen: set[str] = set()
+    for item in raw_variants:
+        if not isinstance(item, dict):
+            continue
+        ctype = str(item.get('content_type') or '').lower()
+        raw_u = str(item.get('url') or '').strip()
+        if not raw_u.startswith(('https://', 'http://')) or raw_u in seen:
+            continue
+        if ctype and ctype != 'video/mp4':
+            continue
+        if not ctype and '.mp4' not in raw_u.lower():
+            continue
+        seen.add(raw_u)
+        m = re.search(r'/vid/(?:avc1/)?(\d+)x(\d+)/', raw_u)
+        w = int(m.group(1)) if m else fallback_w
+        h = int(m.group(2)) if m else fallback_h
+        bitrate = int(item.get('bitrate') or 0)
+        streams.append({'url': media_url(raw_u), 'width': w, 'height': h, 'bitrate': bitrate})
+
+    if not streams:
+        raise Problem('未在这条 X 推文中找到可直接下载的 MP4 视频流。')
+
+    author_obj = tweet.get('author') or {}
+    author = str(author_obj.get('name') or author_obj.get('screen_name') or '').strip() if isinstance(author_obj, dict) else ''
+    text = str(tweet.get('text') or '').strip()
+    cover_url = str(v0.get('thumbnail_url') or '').strip()
+    duration = int(round(float(v0.get('duration') or 0)))
+
+    return {
+        'title': text[:80].replace('\n', ' ').strip() if text else f'X视频_{tid}',
+        'description': text,
+        'author': author,
+        'cover_url': cover_url,
+        'duration': duration,
+        'streams': streams,
+    }
 
 
 def _u64(value: int) -> int:

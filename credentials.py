@@ -19,6 +19,7 @@ PLATFORM_DOMAINS = {
     'xiaohongshu': '.xiaohongshu.com',
     'bilibili': '.bilibili.com',
     'wechat_channels': '.yuanbao.tencent.com',
+    'x': '.x.com',
 }
 
 LOGIN_URLS = {
@@ -26,6 +27,7 @@ LOGIN_URLS = {
     'xiaohongshu': 'https://www.xiaohongshu.com/explore',
     'bilibili': 'https://www.bilibili.com/',
     'wechat_channels': 'https://yuanbao.tencent.com/',
+    'x': 'https://x.com/i/flow/login',
 }
 
 LOGIN_GUIDE_TEXT = {
@@ -33,13 +35,20 @@ LOGIN_GUIDE_TEXT = {
     'xiaohongshu': '请在弹出的浏览器窗口中扫码登录小红书；登录完成后会自动保存。',
     'bilibili': '请在弹出的浏览器窗口中扫码登录哔哩哔哩；登录完成后会自动保存。',
     'wechat_channels': '请在弹出窗口中用微信扫码登录腾讯元宝；如未自动识别，登录成功后直接关闭窗口也会自动保存。',
+    'x': '请在弹出的浏览器窗口中登录 X（Twitter）；登录完成后会自动保存。',
 }
+
+DEFAULT_ASR_API_BASE = 'https://api.siliconflow.cn/v1'
+DEFAULT_ASR_MODEL = 'FunAudioLLM/SenseVoiceSmall'
 
 DEFAULT_CONFIG = {
     'wechat_yuanbao_cookie': '',
     'wechat_api_base': '',
     'wechat_api_token': '',
     'bilibili_cookie': '',
+    'asr_api_key': '',
+    'asr_api_base': '',
+    'asr_model': '',
 }
 
 
@@ -121,11 +130,22 @@ def _count_cookies(platform: str) -> int:
     return len(state.get('cookies', [])) if state else 0
 
 
+def effective_asr_config() -> dict:
+    """Return effective ASR endpoint settings with defaults applied."""
+    cfg = load_config()
+    return {
+        'api_key': cfg['asr_api_key'],
+        'api_base': cfg['asr_api_base'] or DEFAULT_ASR_API_BASE,
+        'model': cfg['asr_model'] or DEFAULT_ASR_MODEL,
+    }
+
+
 def public_summary() -> dict:
     """Return masked config summary safe to expose to the local UI."""
     cfg = load_config()
     dy_count = _count_cookies('douyin')
     xhs_count = _count_cookies('xiaohongshu')
+    x_count = _count_cookies('x')
     return {
         'hasYuanbaoCookie': bool(cfg['wechat_yuanbao_cookie']),
         'wechatApiBase': cfg['wechat_api_base'],
@@ -134,7 +154,12 @@ def public_summary() -> dict:
         'douyinCookieCount': dy_count,
         'hasXhsCookie': xhs_count > 0,
         'xhsCookieCount': xhs_count,
+        'hasXCookie': x_count > 0,
+        'xCookieCount': x_count,
         'hasBilibiliCookie': bool(cfg['bilibili_cookie']),
+        'hasAsrApiKey': bool(cfg['asr_api_key']),
+        'asrApiBase': cfg['asr_api_base'] or DEFAULT_ASR_API_BASE,
+        'asrModel': cfg['asr_model'] or DEFAULT_ASR_MODEL,
     }
 
 
@@ -223,7 +248,7 @@ def parse_cookie_input(raw_text: str, default_domain: str) -> dict:
 
 def save_platform_cookie(platform: str, raw_text: str) -> int:
     """Parse and persist platform cookies into credentials/{platform}_cookie.json."""
-    if platform not in ('douyin', 'xiaohongshu'):
+    if platform not in ('douyin', 'xiaohongshu', 'x'):
         raise CredentialError('不支持该平台的 Cookie 文件保存。')
     _ensure_dirs()
     state = parse_cookie_input(raw_text, PLATFORM_DOMAINS[platform])
@@ -258,7 +283,7 @@ def export_netscape_cookies(platform: str, dest: Path) -> Path | None:
             return None
         state = parse_cookie_input(raw, PLATFORM_DOMAINS['bilibili'])
         cookies = state['cookies']
-    elif platform in ('douyin', 'xiaohongshu'):
+    elif platform in ('douyin', 'xiaohongshu', 'x'):
         state = load_platform_storage_state(platform)
         if not state:
             return None
@@ -326,6 +351,8 @@ def _has_required_login_cookies(platform: str, cookies: list[dict], *, on_close:
         return {'a1', 'web_session'}.issubset(names)
     if platform == 'bilibili':
         return 'SESSDATA' in names
+    if platform == 'x':
+        return 'auth_token' in names
     if platform == 'wechat_channels':
         yb_cookies = _cookies_for_host(cookies, 'yuanbao.tencent.com')
         yb_names = {c.get('name') for c in yb_cookies}
@@ -356,6 +383,11 @@ async def _async_browser_login(platform: str, browser_exe: str, progress_cb) -> 
         }
         if browser_exe:
             launch_kwargs['executable_path'] = browser_exe
+        if platform == 'x':
+            import sources as _src
+            proxy_url = _src.system_http_proxy()
+            if proxy_url:
+                launch_kwargs['proxy'] = {'server': proxy_url}
 
         progress_cb(10, '正在打开独立登录窗口，请稍候…')
         context = await pw.chromium.launch_persistent_context(**launch_kwargs)

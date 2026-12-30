@@ -16,6 +16,7 @@ INCLUDE_FILES = (
     'credentials.py',
     'engines.py',
     'downloader.py',
+    'transcriber.py',
     'index.html',
     'requirements.txt',
     '使用说明.txt',

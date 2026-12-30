@@ -34,7 +34,9 @@ from sources import (
     expand,
     media_url,
     public_ip,
+    system_http_proxy,
     validate,
+    x_via_fxtwitter,
 )
 
 
@@ -77,6 +79,9 @@ class InspectedVideo:
     qualities: list[QualityOption]
     default_quality_id: str
     cover_candidates: list[str] = field(default_factory=list)
+    description: str = ''
+    subtitle_candidates: list[dict] = field(default_factory=list)
+    audio_only_candidates: list[str] = field(default_factory=list)
 
     def to_public_dict(self) -> dict:
         return {
@@ -84,8 +89,10 @@ class InspectedVideo:
             'platform': self.platform,
             'platformLabel': LABELS.get(self.platform, self.platform),
             'title': self.title or '未命名视频',
+            'description': self.description,
             'author': self.author,
             'hasCover': bool(self.cover_url or self.cover_candidates),
+            'hasNativeSubtitle': bool(self.subtitle_candidates),
             'duration': self.duration,
             'defaultQualityId': self.default_quality_id,
             'qualities': [q.to_public_dict() for q in self.qualities],
@@ -424,8 +431,57 @@ def formats(data: dict, platform: str) -> list[str]:
     return [chosen.video_candidates[0], chosen.audio_candidates[0]] if chosen.audio_candidates else [chosen.video_candidates[0]]
 
 
+def _extract_ytdlp_subtitles(data: dict) -> list[dict]:
+    """Extract prioritized native/auto subtitle track URLs from yt-dlp info dict."""
+    if not isinstance(data, dict):
+        return []
+    lang_priority = ('zh-hans', 'zh-cn', 'ai-zh', 'zh', 'zh-hant', 'zh-tw', 'en', 'en-us')
+    ext_priority = ('vtt', 'srt', 'json3', 'json', 'srv1', 'ttml')
+    found: list[dict] = []
+    seen_urls: set[str] = set()
+
+    for bucket_name in ('subtitles', 'automatic_captions'):
+        bucket = data.get(bucket_name)
+        if not isinstance(bucket, dict):
+            continue
+
+        def lang_rank(lang_key: str) -> tuple[int, str]:
+            lk = str(lang_key or '').lower()
+            for idx, pref in enumerate(lang_priority):
+                if lk == pref or lk.startswith(pref + '-'):
+                    return (idx, lk)
+            return (len(lang_priority), lk)
+
+        for lang in sorted(bucket.keys(), key=lang_rank):
+            tracks = bucket.get(lang)
+            if not isinstance(tracks, list):
+                continue
+            ordered = sorted(
+                (t for t in tracks if isinstance(t, dict) and str(t.get('url') or '').startswith(('https://', 'http://'))),
+                key=lambda t: (
+                    ext_priority.index(str(t.get('ext') or '').lower())
+                    if str(t.get('ext') or '').lower() in ext_priority
+                    else len(ext_priority)
+                ),
+            )
+            for tr in ordered:
+                u = str(tr.get('url') or '').strip()
+                if u in seen_urls:
+                    continue
+                try:
+                    validate(u, allow_custom_port=True)
+                except Problem:
+                    continue
+                seen_urls.add(u)
+                found.append({'lang': str(lang), 'format': str(tr.get('ext') or '').lower(), 'url': u})
+                break
+            if len(found) >= 4:
+                return found
+    return found
+
+
 def via_ytdlp(platform: str, url: str, cookie_file: Path | None = None) -> InspectedVideo:
-    if platform not in ('xiaohongshu', 'bilibili'):
+    if platform not in ('xiaohongshu', 'bilibili', 'x'):
         raise Problem(BAD_LINK)
     try:
         import yt_dlp
@@ -441,14 +497,23 @@ def via_ytdlp(platform: str, url: str, cookie_file: Path | None = None) -> Inspe
         'akamaized.net',
         'szbdyd.com',
         'mountaintoys.cn',
+        'api.x.com',
+        'api.twitter.com',
+        'cdn.syndication.twimg.com',
+        'video.twimg.com',
+        'pbs.twimg.com',
+        'abs.twimg.com',
+        'twimg.com',
     )
+    proxy_url = system_http_proxy() if platform == 'x' else ''
 
     class OfficialOnly(yt_dlp.YoutubeDL):
         def urlopen(self, req):
             target = validate(req if isinstance(req, str) else req.url, allow_custom_port=True)
             if not belongs(target.hostname, allowed):
                 raise Problem('平台返回了意外的解析地址。')
-            public_ip(target.hostname, target.port or (443 if target.scheme == 'https' else 80))
+            if not proxy_url:
+                public_ip(target.hostname, target.port or (443 if target.scheme == 'https' else 80))
             return super().urlopen(req)
 
     options = {
@@ -462,7 +527,7 @@ def via_ytdlp(platform: str, url: str, cookie_file: Path | None = None) -> Inspe
         'retries': 1,
         'extractor_retries': 1,
         'usenetrc': False,
-        'proxy': '',
+        'proxy': proxy_url,
         'ignore_no_formats_error': False,
         'allow_unplayable_formats': False,
         'http_headers': {'User-Agent': UA, 'Referer': HOSTS[platform]},
@@ -476,6 +541,9 @@ def via_ytdlp(platform: str, url: str, cookie_file: Path | None = None) -> Inspe
             raise Problem(BAD_LINK)
         info = ydl.process_ie_result(raw, download=False)
         qualities, default_id, title, author, cover, duration = _pick_ytdlp_qualities(info, platform)
+        audio_only = next((list(q.audio_candidates) for q in qualities if q.audio_candidates), [])
+        subtitle_candidates = _extract_ytdlp_subtitles(info)
+        description = str(info.get('description') or '').strip()
         return InspectedVideo(
             inspect_id=secrets.token_hex(8),
             platform=platform,
@@ -488,6 +556,9 @@ def via_ytdlp(platform: str, url: str, cookie_file: Path | None = None) -> Inspe
             headers={'User-Agent': UA, 'Referer': HOSTS[platform]},
             qualities=qualities,
             default_quality_id=default_id,
+            description=description,
+            subtitle_candidates=subtitle_candidates,
+            audio_only_candidates=audio_only,
         )
 
 
@@ -569,6 +640,49 @@ def _extract_douyin_meta_and_qualities(detail: dict) -> tuple[list[QualityOption
     rec = next((q for q in options if q.codec == 'H.264'), options[0])
     rec.recommended = True
     return options, rec.id, title, author, cover_urls, duration
+
+
+def _extract_douyin_extras(detail: dict) -> tuple[list[dict], list[str]]:
+    """Extract optional native subtitle tracks and original-sound audio stream from Douyin aweme_detail."""
+    if not isinstance(detail, dict):
+        return [], []
+    video = detail.get('video') or {}
+    cla_info = video.get('cla_info') or {}
+    caption_infos = cla_info.get('caption_infos') or []
+    subtitles: list[dict] = []
+    if isinstance(caption_infos, list):
+        for cap in caption_infos:
+            if not isinstance(cap, dict):
+                continue
+            raw_u = str(cap.get('url') or '').strip()
+            if not raw_u.startswith(('https://', 'http://')):
+                continue
+            try:
+                validate(raw_u, allow_custom_port=True)
+            except Problem:
+                continue
+            subtitles.append({
+                'lang': str(cap.get('lang') or cap.get('language_code') or 'zh'),
+                'format': str(cap.get('caption_format') or 'vtt').lower(),
+                'url': raw_u,
+            })
+
+    audio_only: list[str] = []
+    music = detail.get('music') or {}
+    author = detail.get('author') or {}
+    if isinstance(music, dict):
+        author_uid = str(author.get('uid') or '')
+        music_owner = str(music.get('owner_id') or '')
+        music_title = str(music.get('title') or '')
+        is_original = bool(music.get('is_original')) or bool(author_uid and music_owner == author_uid) or ('原声' in music_title)
+        if is_original:
+            for u in ((music.get('play_url') or {}).get('url_list') or []):
+                if isinstance(u, str) and u.startswith(('https://', 'http://')):
+                    try:
+                        audio_only.append(media_url(u))
+                    except Problem:
+                        continue
+    return subtitles, audio_only
 
 
 def _extract_douyin_candidates(detail: dict) -> tuple[list[str], str]:
@@ -654,6 +768,7 @@ async def _async_inspect_douyin(url: str, browser_exe: str, storage_state: dict 
 
             if detail_box:
                 options, default_id, title, author, cover_urls, duration = _extract_douyin_meta_and_qualities(detail_box[0])
+                subtitle_candidates, audio_only_candidates = _extract_douyin_extras(detail_box[0])
                 if options:
                     if storage_state is None:
                         try:
@@ -677,6 +792,9 @@ async def _async_inspect_douyin(url: str, browser_exe: str, storage_state: dict 
                         headers={'User-Agent': UA, 'Referer': 'https://www.douyin.com/'},
                         qualities=options,
                         default_quality_id=default_id,
+                        description=title,
+                        subtitle_candidates=subtitle_candidates,
+                        audio_only_candidates=audio_only_candidates,
                     )
 
             dom_urls = await page.evaluate(
@@ -909,6 +1027,7 @@ async def _async_inspect_xhs_playwright(url: str, browser_exe: str, storage_stat
             for card in captured:
                 options, default_id, title, author, cover, duration, is_img = _extract_xhs_meta_and_qualities(card)
                 if options:
+                    desc = str(card.get('desc') or title or '').strip()
                     return InspectedVideo(
                         inspect_id=secrets.token_hex(8),
                         platform='xiaohongshu',
@@ -921,6 +1040,7 @@ async def _async_inspect_xhs_playwright(url: str, browser_exe: str, storage_stat
                         headers={'User-Agent': UA, 'Referer': HOSTS['xiaohongshu']},
                         qualities=options,
                         default_quality_id=default_id,
+                        description=desc,
                     )
                 if is_img:
                     raise Problem('这是小红书图文笔记，没有可下载的视频。')
@@ -938,6 +1058,7 @@ async def _async_inspect_xhs_playwright(url: str, browser_exe: str, storage_stat
             if found:
                 options, default_id, title, author, cover, duration, is_img = _extract_xhs_meta_and_qualities(found[1])
                 if options:
+                    desc = str(found[1].get('desc') or title or '').strip()
                     return InspectedVideo(
                         inspect_id=secrets.token_hex(8),
                         platform='xiaohongshu',
@@ -950,6 +1071,7 @@ async def _async_inspect_xhs_playwright(url: str, browser_exe: str, storage_stat
                         headers={'User-Agent': UA, 'Referer': HOSTS['xiaohongshu']},
                         qualities=options,
                         default_quality_id=default_id,
+                        description=desc,
                     )
                 if is_img:
                     raise Problem('这是小红书图文笔记，没有可下载的视频。')
@@ -1100,7 +1222,90 @@ def inspect_wechat_channels(url: str, progress) -> InspectedVideo:
         headers={},
         qualities=qualities,
         default_quality_id=qualities[0].id,
+        description=res.get('title', ''),
     )
+
+
+def _build_x_qualities_from_fx(data: dict) -> list[QualityOption]:
+    duration = int(data.get('duration') or 0)
+    streams = list(data.get('streams') or [])
+    grouped: dict[int, list[dict]] = {}
+    for st in streams:
+        w = int(st.get('width') or 0)
+        h = int(st.get('height') or 0)
+        short_side = min(w, h) if (w and h) else (h or w or 0)
+        grouped.setdefault(short_side, []).append(st)
+
+    options: list[QualityOption] = []
+    for idx, (short_side, group) in enumerate(sorted(grouped.items(), key=lambda kv: kv[0], reverse=True)):
+        group.sort(key=lambda s: int(s.get('bitrate') or 0), reverse=True)
+        top = group[0]
+        w = int(top.get('width') or 0)
+        h = int(top.get('height') or 0)
+        label, res = _resolution_label(w, h)
+        br = int(top.get('bitrate') or 0)
+        est = int(br / 8 * duration) if (br and duration) else 0
+        urls: list[str] = []
+        for item in group:
+            u = item.get('url')
+            if u and u not in urls:
+                urls.append(u)
+        options.append(QualityOption(
+            id=f'q{idx + 1}',
+            label=label,
+            resolution=res,
+            codec='H.264',
+            codec_hint='通用兼容',
+            size_bytes=est,
+            recommended=(idx == 0),
+            video_candidates=urls,
+        ))
+    return options
+
+
+def inspect_x(url: str, progress) -> InspectedVideo:
+    progress(16, '正在解析 X（Twitter）视频信息与清晰度…')
+    STATE.mkdir(exist_ok=True)
+    last_err: Exception | None = None
+    try:
+        with tempfile.TemporaryDirectory(prefix='x-ck-', dir=STATE) as tmp:
+            cookie_file = creds.export_netscape_cookies('x', Path(tmp) / 'cookies.txt')
+            return via_ytdlp('x', url, cookie_file)
+    except Problem as exc:
+        last_err = exc
+    except Exception as exc:
+        last_err = exc
+
+    progress(28, '正在切换 X 备用解析通道…')
+    try:
+        fx = x_via_fxtwitter(url)
+        options = _build_x_qualities_from_fx(fx)
+        if not options:
+            raise Problem('未在这条 X 推文中找到可下载的视频清晰度。')
+        return InspectedVideo(
+            inspect_id=secrets.token_hex(8),
+            platform='x',
+            source_url=url,
+            title=fx.get('title') or 'X视频',
+            author=fx.get('author') or '',
+            cover_url=fx.get('cover_url') or '',
+            duration=int(fx.get('duration') or 0),
+            referer=HOSTS['x'],
+            headers={'User-Agent': UA, 'Referer': HOSTS['x']},
+            qualities=options,
+            default_quality_id=options[0].id,
+            description=fx.get('description') or '',
+        )
+    except Problem as exc:
+        if not system_http_proxy():
+            raise Problem('无法连接到 X，请确认本机已开启代理后再试。') from None
+        raise exc from None
+    except Exception:
+        if not system_http_proxy():
+            raise Problem('无法连接到 X，请确认本机已开启代理后再试。') from None
+        if isinstance(last_err, Problem):
+            raise last_err from None
+        raise Problem('未能解析这条 X 推文，请确认推文为公开视频且代理连接正常。') from None
 
 
 def inspect_video(platform: str, url: str, progress) -> InspectedVideo:
@@ -1114,6 +1319,8 @@ def inspect_video(platform: str, url: str, progress) -> InspectedVideo:
         return inspect_xiaohongshu(expanded_url, progress)
     if platform == 'bilibili':
         return inspect_bilibili(expanded_url, progress)
+    if platform == 'x':
+        return inspect_x(expanded_url, progress)
     raise Problem(BAD_LINK)
 
 
